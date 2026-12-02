@@ -9,6 +9,8 @@ def test_database_initialization(
     monkeypatch,
 ):
     import app.database as database
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
 
     test_db = tmp_path / "test.db"
 

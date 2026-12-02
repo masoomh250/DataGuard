@@ -4,9 +4,18 @@ import hashlib
 import hmac
 import json
 import secrets
+import os
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -15,7 +24,154 @@ RULES_FILE = BASE_DIR / "rules.json"
 PBKDF2_ITERATIONS = 310_000
 
 
-def get_connection() -> sqlite3.Connection:
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+
+class PostgresRow(dict):
+    """Row compatible with sqlite3.Row for both name and index access."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+class PostgresCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self._lastrowid = None
+
+    @property
+    def lastrowid(self):
+        return self._lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    def execute(self, query, params=None):
+        query = _postgres_sql(query)
+
+        if query.lstrip().upper().startswith("PRAGMA TABLE_INFO"):
+            table = re.search(
+                r"PRAGMA TABLE_INFO\(([^)]+)\)",
+                query,
+                re.IGNORECASE,
+            )
+            if table:
+                table_name = table.group(1).strip().strip('"')
+                self._cursor.execute(
+                    """
+                    SELECT
+                        ROW_NUMBER() OVER (ORDER BY ordinal_position) - 1 AS cid,
+                        column_name AS name,
+                        data_type AS type,
+                        0 AS notnull,
+                        column_default AS dflt_value,
+                        0 AS pk
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = %s
+                    ORDER BY ordinal_position
+                    """,
+                    (table_name,),
+                )
+                return self
+
+        if query.lstrip().upper().startswith("INSERT INTO"):
+            query = re.sub(
+                r"\bAUTOINCREMENT\b",
+                "",
+                query,
+                flags=re.IGNORECASE,
+            )
+
+            if "RETURNING" not in query.upper():
+                query = query.rstrip().rstrip(";") + " RETURNING id"
+
+            self._cursor.execute(query, params)
+            row = self._cursor.fetchone()
+            self._lastrowid = row["id"] if row else None
+            return self
+
+        self._cursor.execute(query, params)
+        return self
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None:
+            return None
+        if isinstance(row, dict):
+            return PostgresRow(row)
+        return row
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        return [
+            PostgresRow(row) if isinstance(row, dict) else row
+            for row in rows
+        ]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def cursor(self):
+        return PostgresCursor(
+            self._connection.cursor(row_factory=dict_row)
+        )
+
+    def execute(self, query, params=None):
+        cursor = self.cursor()
+        cursor.execute(query, params)
+        return cursor
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+
+def _postgres_sql(query: str) -> str:
+    query = query.replace("?", "%s")
+    query = re.sub(
+        r"INTEGER PRIMARY KEY AUTOINCREMENT",
+        "BIGSERIAL PRIMARY KEY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = query.replace(
+        "INSERT OR IGNORE INTO",
+        "INSERT INTO",
+    )
+
+    if "INSERT INTO" in query.upper() and "ON CONFLICT" not in query.upper():
+        if "workspace_members" in query:
+            query = query.rstrip().rstrip(";") + (
+                " ON CONFLICT (workspace_id, user_id) DO NOTHING"
+            )
+
+    return query
+
+
+def get_connection():
+    if DATABASE_URL:
+        if psycopg is None:
+            raise RuntimeError(
+                "psycopg is required when DATABASE_URL is configured."
+            )
+        return PostgresConnection(
+            psycopg.connect(DATABASE_URL)
+        )
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
