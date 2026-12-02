@@ -66,11 +66,12 @@ RESULT_ROOT.mkdir(parents=True, exist_ok=True)
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".parquet", ".json"}
 SESSION_COOKIE = "dataguard_session"
 WORKSPACE_COOKIE = "dataguard_workspace"
-SESSION_SECRET = os.getenv(
-    "DATAGUARD_SESSION_SECRET",
-    "dataguard-development-secret-change-before-production",
-)
-COOKIE_SECURE = os.getenv("DATAGUARD_COOKIE_SECURE", "0") == "1"
+DATAGUARD_ENV = os.getenv("DATAGUARD_ENV", "development").strip().lower()
+
+COOKIE_SECURE = os.getenv(
+    "DATAGUARD_COOKIE_SECURE",
+    "1" if DATAGUARD_ENV == "production" else "0",
+) == "1"
 EMAIL_PROVIDER = os.getenv("DATAGUARD_EMAIL_PROVIDER", "resend").strip().lower()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.getenv("DATAGUARD_FROM_EMAIL", "").strip()
@@ -81,8 +82,13 @@ APP_BASE_URL = os.getenv("DATAGUARD_APP_BASE_URL", "").strip().rstrip("/")
 app = FastAPI(
     title="DataGuard",
     description="Data Quality and ETL Validation Platform",
-    version="1.8.0",
+    version="2.0.0",
 )
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "DataGuard", "version": "2.0.0"}
 
 
 @app.on_event("startup")
@@ -524,7 +530,7 @@ def send_resend_email(to_email: str, subject: str, html_body: str) -> None:
         headers={
             "Authorization": f"Bearer {RESEND_API_KEY}",
             "Content-Type": "application/json",
-            "User-Agent": "DataGuard/1.8",
+            "User-Agent": "DataGuard/2.0",
         },
         method="POST",
     )
