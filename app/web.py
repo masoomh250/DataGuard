@@ -2524,7 +2524,9 @@ async def compare(
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
 async def get_run(request: Request, run_id: str):
-    user = require_user(request)
+    user = get_current_user(request)
+    if user is None:
+        return auth_redirect()
 
     run = get_run_by_result_id(
         run_id,
@@ -2549,7 +2551,9 @@ async def get_run(request: Request, run_id: str):
 
 @app.get("/downloads/{filename}")
 async def download_result(request: Request, filename: str):
-    user = require_user(request)
+    user = get_current_user(request)
+    if user is None:
+        return auth_redirect()
 
     safe = safe_filename(filename)
 
@@ -2594,7 +2598,9 @@ async def download_result(request: Request, filename: str):
 
 @app.get("/reports/{filename}")
 async def get_report(request: Request, filename: str):
-    user = require_user(request)
+    user = get_current_user(request)
+    if user is None:
+        return auth_redirect()
 
     safe = safe_filename(filename)
 
