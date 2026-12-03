@@ -48,6 +48,7 @@ from app.database import (
     accept_workspace_invitation,
     initialize_database,
     save_run,
+    save_run_artifacts,
     update_project,
 )
 
@@ -299,12 +300,30 @@ def save_result_page(
     body: str,
     active: str,
     user=None,
+    report_path: Path | None = None,
+    result_csv_path: Path | None = None,
 ) -> Path:
     rendered = page(title, body, active, user)
+
     result_path = RESULT_ROOT / f"{run_id}.html"
     result_path.write_text(rendered, encoding="utf-8")
-    return result_path
 
+    report_html = None
+    if report_path is not None and report_path.exists():
+        report_html = report_path.read_text(encoding="utf-8")
+
+    result_csv = None
+    if result_csv_path is not None and result_csv_path.exists():
+        result_csv = result_csv_path.read_text(encoding="utf-8")
+
+    save_run_artifacts(
+        result_id=run_id,
+        result_html=rendered,
+        report_html=report_html,
+        result_csv=result_csv,
+    )
+
+    return result_path
 
 def parse_score(output: str, label: str) -> float | None:
     match = re.search(
@@ -1106,7 +1125,7 @@ async def home(request: Request):
 
       <div class="card full">
         <div class="section-title" style="margin-top:0">
-          <div><h2>Run History</h2><p>Your account's validation history is stored in SQLite.</p></div>
+          <div><h2>Run History</h2><p>Your account's validation history is stored securely in PostgreSQL.</p></div>
           <a class="button secondary" href="/projects">Manage Projects</a>
         </div>
         {render_history_table(runs)}
@@ -2346,7 +2365,15 @@ async def validate(
         </div>
         """
 
-        save_result_page(run_id, "Data Quality Result", body, "Data Quality", user)
+        save_result_page(
+            run_id,
+            "Data Quality Result",
+            body,
+            "Data Quality",
+            user,
+            report_path=report_path,
+            result_csv_path=RESULT_ROOT / csv_name,
+        )
         return HTMLResponse(page("Data Quality Result", body, "Data Quality", user))
 
     except Exception as exc:
@@ -2472,7 +2499,15 @@ async def compare(
         </div>
         """
 
-        save_result_page(run_id, "ETL Validation Result", body, "ETL Validation", user)
+        save_result_page(
+            run_id,
+            "ETL Validation Result",
+            body,
+            "ETL Validation",
+            user,
+            report_path=report_path,
+            result_csv_path=RESULT_ROOT / csv_name,
+        )
         return HTMLResponse(page("ETL Validation Result", body, "ETL Validation", user))
 
     except Exception as exc:
@@ -2489,54 +2524,103 @@ async def compare(
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
 async def get_run(request: Request, run_id: str):
-    user = get_current_user(request)
-    if user is None:
-        return auth_redirect()
-    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
-        return HTMLResponse("Invalid run ID.", status_code=400)
+    user = require_user(request)
 
-    run = get_run_by_result_id(run_id, int(user["id"]), workspace_id=workspace_id_for_request(request, user))
+    run = get_run_by_result_id(
+        run_id,
+        int(user["id"]),
+        workspace_id=workspace_id_for_request(request, user),
+    )
+
     if run is None:
-        return HTMLResponse("Run not found.", status_code=404)
+        return HTMLResponse("Run result page not found.", status_code=404)
 
+    # PostgreSQL persisted artifact
+    if run["result_html"]:
+        return HTMLResponse(run["result_html"])
+
+    # Local filesystem fallback for older runs
     path = RESULT_ROOT / f"{run_id}.html"
+
     if not path.exists():
         return HTMLResponse("Run result page not found.", status_code=404)
 
     return HTMLResponse(path.read_text(encoding="utf-8"))
 
-
 @app.get("/downloads/{filename}")
 async def download_result(request: Request, filename: str):
-    user = get_current_user(request)
-    if user is None:
-        return auth_redirect()
+    user = require_user(request)
+
     safe = safe_filename(filename)
+
+    if safe is None:
+        return HTMLResponse("Invalid filename.", status_code=400)
+
+    run_id = safe.split("_", 1)[0]
+
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        return HTMLResponse("Invalid result file.", status_code=400)
+
+    run = get_run_by_result_id(
+        run_id,
+        int(user["id"]),
+        workspace_id=workspace_id_for_request(request, user),
+    )
+
+    if run is None:
+        return HTMLResponse("Result not found.", status_code=404)
+
+    # PostgreSQL persisted CSV
+    if run["result_csv"]:
+        return Response(
+            content=run["result_csv"],
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe}"'
+            },
+        )
+
+    # Local filesystem fallback for older runs
     path = RESULT_ROOT / safe
 
     if not path.exists() or path.suffix.lower() != ".csv":
-        return HTMLResponse("Download not found.", status_code=404)
+        return HTMLResponse("Result file not found.", status_code=404)
 
-    run_id = safe.split("_", 1)[0]
-    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
-        return HTMLResponse("Download not found.", status_code=404)
-    if get_run_by_result_id(run_id, int(user["id"]), workspace_id=workspace_id_for_request(request, user)) is None:
-        return HTMLResponse("Download not found.", status_code=404)
-
-    return FileResponse(path, media_type="text/csv", filename=path.name)
-
+    return FileResponse(
+        path,
+        media_type="text/csv",
+        filename=path.name,
+    )
 
 @app.get("/reports/{filename}")
 async def get_report(request: Request, filename: str):
-    user = get_current_user(request)
-    if user is None:
-        return auth_redirect()
+    user = require_user(request)
+
     safe = safe_filename(filename)
+
+    if safe is None or not safe.lower().endswith(".html"):
+        return HTMLResponse("Invalid report filename.", status_code=400)
+
+    run = get_run_by_report_path(
+        safe,
+        int(user["id"]),
+        workspace_id=workspace_id_for_request(request, user),
+    )
+
+    if run is None:
+        return HTMLResponse("Report not found.", status_code=404)
+
+    # PostgreSQL persisted report
+    if run["report_html"]:
+        return HTMLResponse(run["report_html"])
+
+    # Local filesystem fallback for older runs
     path = REPORT_ROOT / safe
 
-    if not path.exists() or path.suffix.lower() != ".html":
-        return HTMLResponse("Report not found.", status_code=404)
-    if get_run_by_report_path(safe, int(user["id"]), workspace_id=workspace_id_for_request(request, user)) is None:
+    if not path.exists():
         return HTMLResponse("Report not found.", status_code=404)
 
-    return FileResponse(path, media_type="text/html")
+    return FileResponse(
+        path,
+        media_type="text/html",
+    )

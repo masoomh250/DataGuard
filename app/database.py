@@ -347,13 +347,26 @@ def initialize_database() -> None:
                 report_path TEXT,
                 created_at TEXT NOT NULL,
                 result_id TEXT,
+                result_html TEXT,
+                report_html TEXT,
+                result_csv TEXT,
                 FOREIGN KEY (project_id) REFERENCES projects(id)
             )
         """)
 
         run_columns = [row[1] for row in cursor.execute("PRAGMA table_info(runs)").fetchall()]
+
         if "result_id" not in run_columns:
             cursor.execute("ALTER TABLE runs ADD COLUMN result_id TEXT")
+
+        if "result_html" not in run_columns:
+            cursor.execute("ALTER TABLE runs ADD COLUMN result_html TEXT")
+
+        if "report_html" not in run_columns:
+            cursor.execute("ALTER TABLE runs ADD COLUMN report_html TEXT")
+
+        if "result_csv" not in run_columns:
+            cursor.execute("ALTER TABLE runs ADD COLUMN result_csv TEXT")
 
         cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_result_id ON runs(result_id)")
 
@@ -857,6 +870,30 @@ def save_run(
     finally:
         connection.close()
 
+
+
+
+def save_run_artifacts(
+    result_id: str,
+    result_html: str | None = None,
+    report_html: str | None = None,
+    result_csv: str | None = None,
+) -> None:
+    connection = get_connection()
+    try:
+        connection.execute(
+            """
+            UPDATE runs
+            SET result_html = ?,
+                report_html = ?,
+                result_csv = ?
+            WHERE result_id = ?
+            """,
+            (result_html, report_html, result_csv, result_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 def get_runs(limit: int = 100, user_id: int | None = None, workspace_id: int | None = None) -> list[sqlite3.Row]:
     connection = get_connection()
